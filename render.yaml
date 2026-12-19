@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: ai-website-builder
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: RATE_LIMIT_MAX
+        value: "5"
+      - key: RATE_LIMIT_WINDOW
+        value: "3600"
+      - key: WORKSPACE_MAX_AGE_SECONDS
+        value: "86400"
+      - key: WORKSPACE_CLEANUP_INTERVAL_SECONDS
+        value: "3600"

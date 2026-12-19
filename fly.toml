@@ -1,0 +1,27 @@
+# Fly.io deployment configuration
+# Run `fly launch --no-deploy` to bind your own app name, then `fly secrets set GEMINI_API_KEY=...` and `fly deploy`.
+app = "ai-website-builder"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8000"
+  GEMINI_MODEL = "gemini-3.5-flash-lite"
+  WORKSPACE_MAX_AGE_SECONDS = "86400"
+  WORKSPACE_CLEANUP_INTERVAL_SECONDS = "3600"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/health"

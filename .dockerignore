@@ -1,0 +1,12 @@
+.env
+.env.*
+venv/
+.venv/
+workspace/
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+*.md
+render.yaml
+fly.toml
