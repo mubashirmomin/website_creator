@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from openai import RateLimitError
 from pydantic import BaseModel
 
 from agent import MODEL, run_agent_stream
@@ -336,6 +337,21 @@ def chat(
                 user_api_key=custom_key,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
+        except RateLimitError as e:
+            logger.warning("Gemini RateLimitError (byok=%s): %s", bool(custom_key), e)
+            if custom_key:
+                payload = {
+                    "type": "error",
+                    "code": "rate_limit_byok",
+                    "text": "Your Gemini API key has reached Google's rate limit or quota. Please wait a moment and try again, or check your usage in Google AI Studio.",
+                }
+            else:
+                payload = {
+                    "type": "error",
+                    "code": "rate_limit_server",
+                    "text": "The server's free-tier limit has been reached for now. Please come back later, or add your own free Gemini API key to continue immediately.",
+                }
+            yield f"data: {json.dumps(payload)}\n\n"
         except Exception as e:
             detail = str(e)
             body = getattr(e, "body", None)

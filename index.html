@@ -3009,9 +3009,14 @@
               receivedError = true;
               assistantDiv.className = "msg error";
               body.innerHTML = "";
-              body.textContent = "Error: " + event.text;
+              const isRateLimit =
+                event.code === "rate_limit_server" || event.code === "rate_limit_byok";
+              body.textContent = isRateLimit ? event.text : "Error: " + event.text;
               chatHistory.pop();
               saveHistory(sessionId, chatHistory);
+              if (event.code === "rate_limit_server") {
+                openSettingsModal();
+              }
             }
             messagesDiv.scrollTop = messagesDiv.scrollHeight;
           }
