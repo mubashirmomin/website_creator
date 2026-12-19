@@ -3008,7 +3008,8 @@
             } else if (event.type === "error") {
               receivedError = true;
               assistantDiv.className = "msg error";
-              assistantDiv.textContent = "Error: " + event.text;
+              body.innerHTML = "";
+              body.textContent = "Error: " + event.text;
               chatHistory.pop();
               saveHistory(sessionId, chatHistory);
             }

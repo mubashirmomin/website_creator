@@ -59,10 +59,10 @@ def run_agent_stream(
                 assistant_text += delta.content
                 yield {"type": "token", "text": delta.content}
 
-            # Reassemble streamed tool call chunks
+            # Reassemble streamed tool call chunks (preserving Gemini thought_signature / extra_content)
             if delta.tool_calls:
                 for tc in delta.tool_calls:
-                    idx = tc.index
+                    idx = tc.index if tc.index is not None else 0
                     if idx not in tool_calls_map:
                         tool_calls_map[idx] = {
                             "id": tc.id or f"call_{step}_{idx}",
@@ -75,6 +75,23 @@ def run_agent_stream(
                         tool_calls_map[idx]["function"]["name"] += tc.function.name
                     if tc.function and tc.function.arguments:
                         tool_calls_map[idx]["function"]["arguments"] += tc.function.arguments
+
+                    # Preserve provider-specific metadata (e.g. extra_content.google.thought_signature)
+                    extra_content = getattr(tc, "extra_content", None)
+                    if extra_content is None and getattr(tc, "model_extra", None):
+                        extra_content = tc.model_extra.get("extra_content")
+                    if extra_content is not None:
+                        if hasattr(extra_content, "model_dump"):
+                            extra_content = extra_content.model_dump(exclude_none=True)
+                        tool_calls_map[idx]["extra_content"] = extra_content
+
+                    if getattr(tc, "model_extra", None):
+                        for k, v in tc.model_extra.items():
+                            if k == "extra_content" or v is None:
+                                continue
+                            if hasattr(v, "model_dump"):
+                                v = v.model_dump(exclude_none=True)
+                            tool_calls_map[idx][k] = v
 
         # If no tools were called, the model is done
         if not tool_calls_map:

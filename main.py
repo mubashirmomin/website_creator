@@ -337,7 +337,12 @@ def chat(
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except Exception as e:
-            yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
+            detail = str(e)
+            body = getattr(e, "body", None)
+            if body:
+                detail = f"{detail} — {body}"
+            logger.exception("Agent stream error: %s", detail)
+            yield f"data: {json.dumps({'type': 'error', 'text': detail})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
