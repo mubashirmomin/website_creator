@@ -9,8 +9,22 @@ primary_region = "iad"
 [env]
   PORT = "8000"
   GEMINI_MODEL = "gemini-3.5-flash-lite"
+  TRUST_PROXY_HEADERS = "true"
+  RATE_LIMIT_MAX = "5"
+  RATE_LIMIT_WINDOW = "3600"
+  GLOBAL_RATE_LIMIT_DAILY = "200"
   WORKSPACE_MAX_AGE_SECONDS = "86400"
   WORKSPACE_CLEANUP_INTERVAL_SECONDS = "3600"
+  MAX_FILE_BYTES = "524288"
+  MAX_WORKSPACE_BYTES = "10485760"
+  MAX_WORKSPACE_FILES = "100"
+  MAX_MESSAGES = "40"
+  MAX_MESSAGE_CHARS = "8000"
+  MAX_TOTAL_PROMPT_CHARS = "40000"
+  # Set when attaching separate custom domains:
+  # APP_ORIGIN = "https://builder.example.com"
+  # PREVIEW_BASE_URL = "https://preview.example.com"
+  # PREVIEW_HOST = "preview.example.com"
 
 [http_service]
   internal_port = 8000

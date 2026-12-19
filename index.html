@@ -1988,7 +1988,12 @@
           <!-- Live Preview -->
           <div id="preview-view">
             <div id="preview-frame-shell" class="preview-frame-shell">
-              <iframe id="preview-frame" title="Live Website Preview"></iframe>
+              <iframe
+                id="preview-frame"
+                title="Live Website Preview"
+                sandbox="allow-scripts allow-forms allow-modals"
+                referrerpolicy="no-referrer"
+              ></iframe>
               <div id="preview-placeholder" class="preview-placeholder">
                 <div class="orb orb-sm" style="width:44px;height:44px;"></div>
                 <h3>Live preview ready</h3>
@@ -2075,6 +2080,10 @@
           <div class="info-tile">
             <span>Auto Cleanup TTL</span>
             <strong id="modal-cleanup-ttl">24h</strong>
+          </div>
+          <div class="info-tile" style="grid-column: span 2;">
+            <span>Preview Origin</span>
+            <strong id="modal-preview-origin">Same-origin (sandboxed iframe)</strong>
           </div>
         </div>
 
@@ -2200,7 +2209,15 @@
     let currentView = chatHistory.length > 0 ? "workspace" : "dashboard";
     let isStreaming = false;
     let serverModel = "gemini-3.5-flash-lite";
+    let previewBaseUrl = "";
     let quotaInfo = { limit: 5, used: 0, remaining: 5, model: serverModel };
+
+    function buildPreviewUrl(relPath, cacheBust = false) {
+      const clean = String(relPath || "").trim().replace(/^\/+/, "");
+      const base = previewBaseUrl ? previewBaseUrl.replace(/\/+$/, "") : "";
+      const url = `${base}/preview/${sessionId}/${clean}`;
+      return cacheBust ? `${url}?t=${Date.now()}` : url;
+    }
 
     const EXAMPLE_PROMPTS = [
       "Create a minimalist architecture studio website in folder studio with index.html, style.css, and script.js featuring a project gallery and lightbox.",
@@ -2618,7 +2635,7 @@
       const path = (customPath || previewPathInput.value).trim().replace(/^\/+/, "");
       if (!path) return;
       previewPathInput.value = path;
-      previewFrame.src = `/preview/${sessionId}/${path}?t=${Date.now()}`;
+      previewFrame.src = buildPreviewUrl(path, true);
       previewPlaceholder.classList.add("hidden");
       if (currentView !== "workspace") setView("workspace");
       if (activeTab !== "preview") switchTab("preview");
@@ -2627,7 +2644,7 @@
     function openPreviewNewTab() {
       const path = previewPathInput.value.trim().replace(/^\/+/, "");
       if (!path) return showToast("Enter or generate an HTML file path first.");
-      window.open(`/preview/${sessionId}/${path}`, "_blank", "noopener");
+      window.open(buildPreviewUrl(path, false), "_blank", "noopener,noreferrer");
     }
 
     function previewActiveCodeFile() {
@@ -2698,7 +2715,7 @@
             data.files.find((f) => f.toLowerCase().endsWith(".html"));
           if (firstHtml) {
             previewPathInput.value = firstHtml;
-            previewFrame.src = `/preview/${sessionId}/${firstHtml}?t=${Date.now()}`;
+            previewFrame.src = buildPreviewUrl(firstHtml, true);
             previewPlaceholder.classList.add("hidden");
           }
         }
@@ -2811,6 +2828,11 @@
           document.getElementById("model-badge-label").textContent = data.model;
           document.getElementById("modal-model-name").textContent = data.model;
         }
+        if (data.preview_base_url !== undefined) {
+          previewBaseUrl = data.preview_base_url || "";
+          document.getElementById("modal-preview-origin").textContent =
+            previewBaseUrl || "Same-origin (sandboxed iframe)";
+        }
         updateKeyUI();
       } catch {
         // Non-fatal
@@ -2829,6 +2851,11 @@
           serverModel = data.model;
           document.getElementById("model-badge-label").textContent = data.model;
           document.getElementById("modal-model-name").textContent = data.model;
+        }
+        if (data.preview_base_url !== undefined) {
+          previewBaseUrl = data.preview_base_url || "";
+          document.getElementById("modal-preview-origin").textContent =
+            previewBaseUrl || "Same-origin (sandboxed iframe)";
         }
       } catch {
         document.getElementById("health-dot").classList.add("warn");
@@ -3022,9 +3049,9 @@
     updateActiveChatTitle();
     renderMessages();
     setView(currentView);
-    refreshFileList(true);
-    fetchQuota();
-    fetchHealth();
+    Promise.allSettled([fetchQuota(), fetchHealth()]).then(() => {
+      refreshFileList(true);
+    });
   </script>
 </body>
 </html>

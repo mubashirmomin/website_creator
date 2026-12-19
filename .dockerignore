@@ -3,6 +3,7 @@
 venv/
 .venv/
 workspace/
+.rate_limits.db*
 __pycache__/
 *.py[cod]
 .git/

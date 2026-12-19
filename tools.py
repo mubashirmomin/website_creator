@@ -10,14 +10,32 @@ logger = logging.getLogger(__name__)
 WORKSPACE_DIR = Path("workspace").resolve()
 WORKSPACE_DIR.mkdir(exist_ok=True)
 
+MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(512 * 1024)))  # 512 KB
+MAX_WORKSPACE_BYTES = int(os.getenv("MAX_WORKSPACE_BYTES", str(10 * 1024 * 1024)))  # 10 MB
+MAX_WORKSPACE_FILES = int(os.getenv("MAX_WORKSPACE_FILES", "100"))
 
-def _get_session_dir(session_id: str) -> Path:
-    """Ensure session_id is safe and return workspace/<session_id>."""
+
+def _validate_session_id(session_id: str) -> Path:
+    """Validate session_id and return its resolved path without creating it."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", session_id):
         raise ValueError("Invalid session ID.")
     session_dir = (WORKSPACE_DIR / session_id).resolve()
     if not session_dir.is_relative_to(WORKSPACE_DIR) or session_dir == WORKSPACE_DIR:
         raise ValueError("Access denied.")
+    return session_dir
+
+
+def _get_existing_session_dir(session_id: str) -> Path | None:
+    """Validate session_id and return workspace/<session_id> only if it exists."""
+    session_dir = _validate_session_id(session_id)
+    if session_dir.is_dir():
+        return session_dir
+    return None
+
+
+def _get_session_dir(session_id: str) -> Path:
+    """Ensure session_id is safe and return workspace/<session_id>, creating it if needed."""
+    session_dir = _validate_session_id(session_id)
     session_dir.mkdir(parents=True, exist_ok=True)
     return session_dir
 
@@ -25,12 +43,8 @@ def _get_session_dir(session_id: str) -> Path:
 def touch_session(session_id: str) -> None:
     """Update an existing session directory's modification time to mark it active."""
     try:
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", session_id):
-            return
-        session_dir = (WORKSPACE_DIR / session_id).resolve()
-        if not session_dir.is_relative_to(WORKSPACE_DIR) or session_dir == WORKSPACE_DIR:
-            return
-        if session_dir.is_dir():
+        session_dir = _get_existing_session_dir(session_id)
+        if session_dir is not None:
             os.utime(session_dir, None)
     except Exception:
         pass
@@ -96,10 +110,46 @@ def count_active_workspaces() -> int:
 def _safe_path(session_id: str, relative_path: str) -> Path:
     """Resolve a path and ensure it stays inside the user's session folder."""
     session_dir = _get_session_dir(session_id)
-    target = (session_dir / relative_path).resolve()
+    if not relative_path or "\x00" in relative_path:
+        raise ValueError("Invalid path.")
+    candidate = session_dir / relative_path
+    if candidate.is_symlink():
+        raise ValueError("Access denied: Symlinks are not allowed.")
+    target = candidate.resolve()
     if not target.is_relative_to(session_dir):
         raise ValueError("Access denied: Path escapes your workspace.")
     return target
+
+
+def _safe_existing_path(session_id: str, relative_path: str) -> Path | None:
+    """Resolve a path inside an existing session folder without creating the folder."""
+    session_dir = _get_existing_session_dir(session_id)
+    if session_dir is None:
+        return None
+    if not relative_path or "\x00" in relative_path:
+        raise ValueError("Invalid path.")
+    candidate = session_dir / relative_path
+    if candidate.is_symlink():
+        raise ValueError("Access denied: Symlinks are not allowed.")
+    target = candidate.resolve()
+    if not target.is_relative_to(session_dir):
+        raise ValueError("Access denied: Path escapes your workspace.")
+    return target
+
+
+def _workspace_usage(session_dir: Path) -> tuple[int, int]:
+    """Return (file_count, total_bytes) for regular non-symlink files."""
+    count = 0
+    total = 0
+    for item in session_dir.rglob("*"):
+        if item.is_symlink() or not item.is_file():
+            continue
+        try:
+            total += item.stat().st_size
+            count += 1
+        except OSError:
+            continue
+    return count, total
 
 
 def create_directory(session_id: str, path: str) -> str:
@@ -113,7 +163,24 @@ def create_directory(session_id: str, path: str) -> str:
 
 def write_file(session_id: str, path: str, content: str) -> str:
     try:
+        session_dir = _get_session_dir(session_id)
         target = _safe_path(session_id, path)
+        if target == session_dir:
+            return "Error writing file: Path must point to a file."
+
+        encoded_size = len(content.encode("utf-8"))
+        if encoded_size > MAX_FILE_BYTES:
+            return f"Error writing file: Exceeds max file size ({MAX_FILE_BYTES // 1024} KB)."
+
+        file_count, total_bytes = _workspace_usage(session_dir)
+        is_overwrite = target.exists() and target.is_file()
+        old_size = target.stat().st_size if is_overwrite else 0
+
+        if not is_overwrite and file_count >= MAX_WORKSPACE_FILES:
+            return f"Error writing file: Workspace file limit reached ({MAX_WORKSPACE_FILES} files)."
+        if (total_bytes - old_size + encoded_size) > MAX_WORKSPACE_BYTES:
+            return f"Error writing file: Workspace size limit reached ({MAX_WORKSPACE_BYTES // (1024 * 1024)} MB)."
+
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"File written successfully: {path}"
@@ -123,21 +190,28 @@ def write_file(session_id: str, path: str, content: str) -> str:
 
 def list_files(session_id: str, path: str = "") -> str:
     try:
-        session_dir = _get_session_dir(session_id)
-        target = _safe_path(session_id, path)
-        if not target.exists():
+        session_dir = _get_existing_session_dir(session_id)
+        if session_dir is None:
+            return "Directory is empty."
+        target = _safe_existing_path(session_id, path) if path else session_dir
+        if target is None or not target.exists():
             return "Path does not exist."
-        items = [str(p.relative_to(session_dir)) for p in target.rglob("*")]
-        return "\n".join(items) if items else "Directory is empty."
+        items = [
+            str(p.relative_to(session_dir)).replace("\\", "/")
+            for p in target.rglob("*")
+            if not p.is_symlink()
+        ]
+        return "\n".join(sorted(items)) if items else "Directory is empty."
     except Exception as e:
         return f"Error listing files: {e}"
 
+
 def read_file(session_id: str, path: str) -> str:
     try:
-        target = _safe_path(session_id, path)
-        if not target.exists() or not target.is_file():
+        target = _safe_existing_path(session_id, path)
+        if target is None or not target.exists() or not target.is_file():
             return f"File not found: {path}"
-        return target.read_text(encoding="utf-8")
+        return target.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         return f"Error reading file: {e}"
 

@@ -4,6 +4,7 @@
 venv/
 .venv/
 workspace/
+.rate_limits.db*
 __pycache__/
 *.py[cod]
 .DS_Store
