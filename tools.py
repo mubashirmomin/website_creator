@@ -2,17 +2,33 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 WORKSPACE_DIR = Path("workspace").resolve()
 WORKSPACE_DIR.mkdir(exist_ok=True)
+STAGING_ROOT = WORKSPACE_DIR / ".staging"
 
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(512 * 1024)))  # 512 KB
 MAX_WORKSPACE_BYTES = int(os.getenv("MAX_WORKSPACE_BYTES", str(10 * 1024 * 1024)))  # 10 MB
 MAX_WORKSPACE_FILES = int(os.getenv("MAX_WORKSPACE_FILES", "100"))
+STAGING_MAX_AGE_SECONDS = int(os.getenv("STAGING_MAX_AGE_SECONDS", "3600"))  # 1 hour
+
+_SESSION_LOCKS_GUARD = threading.Lock()
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_session_lock(session_id: str) -> threading.Lock:
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _SESSION_LOCKS[session_id] = lock
+        return lock
 
 
 def _validate_session_id(session_id: str) -> Path:
@@ -68,7 +84,7 @@ def _get_last_activity(directory: Path) -> float:
 
 
 def cleanup_inactive_workspaces(max_age_seconds: int = 86400) -> int:
-    """Delete workspace/<session_id>/ folders inactive longer than max_age_seconds.
+    """Delete inactive workspace/<session_id>/ folders and stale .staging entries.
 
     Returns the number of deleted directories.
     """
@@ -79,7 +95,7 @@ def cleanup_inactive_workspaces(max_age_seconds: int = 86400) -> int:
     deleted = 0
 
     for entry in WORKSPACE_DIR.iterdir():
-        if not entry.is_dir():
+        if not entry.is_dir() or entry.name.startswith("."):
             continue
         # Safety check: only delete valid session directories strictly inside WORKSPACE_DIR
         if not re.fullmatch(r"[a-zA-Z0-9_-]{8,64}", entry.name):
@@ -97,28 +113,48 @@ def cleanup_inactive_workspaces(max_age_seconds: int = 86400) -> int:
             except OSError as exc:
                 logger.warning("Failed to delete workspace %s: %s", entry.name, exc)
 
+    # Also reap abandoned staging directories left behind by hard crashes
+    if STAGING_ROOT.is_dir():
+        for staged in STAGING_ROOT.iterdir():
+            if not staged.is_dir():
+                continue
+            try:
+                last_active = _get_last_activity(staged.resolve())
+                if now - last_active >= STAGING_MAX_AGE_SECONDS:
+                    shutil.rmtree(staged, ignore_errors=True)
+                    logger.info("Cleaned up stale staging dir: %s", staged.name)
+            except OSError:
+                continue
+
     return deleted
 
 
 def count_active_workspaces() -> int:
-    """Count existing workspace subdirectories."""
+    """Count existing user workspace subdirectories (excluding internal dot-dirs)."""
     if not WORKSPACE_DIR.exists():
         return 0
-    return sum(1 for entry in WORKSPACE_DIR.iterdir() if entry.is_dir())
+    return sum(
+        1 for entry in WORKSPACE_DIR.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    )
+
+
+def _safe_path_in_root(root_dir: Path, relative_path: str) -> Path:
+    """Resolve relative_path and verify it stays strictly inside root_dir."""
+    if not relative_path or "\x00" in relative_path:
+        raise ValueError("Invalid path.")
+    candidate = root_dir / relative_path
+    if candidate.is_symlink():
+        raise ValueError("Access denied: Symlinks are not allowed.")
+    target = candidate.resolve()
+    if not target.is_relative_to(root_dir):
+        raise ValueError("Access denied: Path escapes your workspace.")
+    return target
 
 
 def _safe_path(session_id: str, relative_path: str) -> Path:
     """Resolve a path and ensure it stays inside the user's session folder."""
-    session_dir = _get_session_dir(session_id)
-    if not relative_path or "\x00" in relative_path:
-        raise ValueError("Invalid path.")
-    candidate = session_dir / relative_path
-    if candidate.is_symlink():
-        raise ValueError("Access denied: Symlinks are not allowed.")
-    target = candidate.resolve()
-    if not target.is_relative_to(session_dir):
-        raise ValueError("Access denied: Path escapes your workspace.")
-    return target
+    return _safe_path_in_root(_get_session_dir(session_id), relative_path)
 
 
 def _safe_existing_path(session_id: str, relative_path: str) -> Path | None:
@@ -126,22 +162,14 @@ def _safe_existing_path(session_id: str, relative_path: str) -> Path | None:
     session_dir = _get_existing_session_dir(session_id)
     if session_dir is None:
         return None
-    if not relative_path or "\x00" in relative_path:
-        raise ValueError("Invalid path.")
-    candidate = session_dir / relative_path
-    if candidate.is_symlink():
-        raise ValueError("Access denied: Symlinks are not allowed.")
-    target = candidate.resolve()
-    if not target.is_relative_to(session_dir):
-        raise ValueError("Access denied: Path escapes your workspace.")
-    return target
+    return _safe_path_in_root(session_dir, relative_path)
 
 
-def _workspace_usage(session_dir: Path) -> tuple[int, int]:
+def _workspace_usage(root_dir: Path) -> tuple[int, int]:
     """Return (file_count, total_bytes) for regular non-symlink files."""
     count = 0
     total = 0
-    for item in session_dir.rglob("*"):
+    for item in root_dir.rglob("*"):
         if item.is_symlink() or not item.is_file():
             continue
         try:
@@ -152,27 +180,26 @@ def _workspace_usage(session_dir: Path) -> tuple[int, int]:
     return count, total
 
 
-def create_directory(session_id: str, path: str) -> str:
+def _create_directory_in(root_dir: Path, path: str) -> str:
     try:
-        target = _safe_path(session_id, path)
+        target = _safe_path_in_root(root_dir, path)
         target.mkdir(parents=True, exist_ok=True)
         return f"Directory created: {path}"
     except Exception as e:
         return f"Error creating directory: {e}"
 
 
-def write_file(session_id: str, path: str, content: str) -> str:
+def _write_file_in(root_dir: Path, path: str, content: str) -> str:
     try:
-        session_dir = _get_session_dir(session_id)
-        target = _safe_path(session_id, path)
-        if target == session_dir:
+        target = _safe_path_in_root(root_dir, path)
+        if target == root_dir:
             return "Error writing file: Path must point to a file."
 
         encoded_size = len(content.encode("utf-8"))
         if encoded_size > MAX_FILE_BYTES:
             return f"Error writing file: Exceeds max file size ({MAX_FILE_BYTES // 1024} KB)."
 
-        file_count, total_bytes = _workspace_usage(session_dir)
+        file_count, total_bytes = _workspace_usage(root_dir)
         is_overwrite = target.exists() and target.is_file()
         old_size = target.stat().st_size if is_overwrite else 0
 
@@ -188,16 +215,13 @@ def write_file(session_id: str, path: str, content: str) -> str:
         return f"Error writing file: {e}"
 
 
-def list_files(session_id: str, path: str = "") -> str:
+def _list_files_in(root_dir: Path, path: str = "") -> str:
     try:
-        session_dir = _get_existing_session_dir(session_id)
-        if session_dir is None:
-            return "Directory is empty."
-        target = _safe_existing_path(session_id, path) if path else session_dir
-        if target is None or not target.exists():
+        target = _safe_path_in_root(root_dir, path) if path else root_dir
+        if not target.exists():
             return "Path does not exist."
         items = [
-            str(p.relative_to(session_dir)).replace("\\", "/")
+            str(p.relative_to(root_dir)).replace("\\", "/")
             for p in target.rglob("*")
             if not p.is_symlink()
         ]
@@ -206,14 +230,152 @@ def list_files(session_id: str, path: str = "") -> str:
         return f"Error listing files: {e}"
 
 
-def read_file(session_id: str, path: str) -> str:
+def _read_file_in(root_dir: Path, path: str) -> str:
     try:
-        target = _safe_existing_path(session_id, path)
-        if target is None or not target.exists() or not target.is_file():
+        target = _safe_path_in_root(root_dir, path)
+        if not target.exists() or not target.is_file():
             return f"File not found: {path}"
         return target.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         return f"Error reading file: {e}"
+
+
+def create_directory(session_id: str, path: str) -> str:
+    return _create_directory_in(_get_session_dir(session_id), path)
+
+
+def write_file(session_id: str, path: str, content: str) -> str:
+    return _write_file_in(_get_session_dir(session_id), path, content)
+
+
+def list_files(session_id: str, path: str = "") -> str:
+    session_dir = _get_existing_session_dir(session_id)
+    if session_dir is None:
+        return "Directory is empty."
+    return _list_files_in(session_dir, path)
+
+
+def read_file(session_id: str, path: str) -> str:
+    session_dir = _get_existing_session_dir(session_id)
+    if session_dir is None:
+        return f"File not found: {path}"
+    return _read_file_in(session_dir, path)
+
+
+class WorkspaceTransaction:
+    """Copy-on-write staging transaction for multi-file agent turns.
+
+    All tool reads/writes operate against an isolated staging directory inside
+    workspace/.staging/. The live workspace/<session_id>/ is only swapped in
+    when commit() is called after a clean turn completion. Any interruption,
+    exception, or client disconnect automatically rolls back via __exit__().
+    """
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.live_dir = _validate_session_id(session_id)
+        self._lock = _get_session_lock(session_id)
+        self.staging_dir: Path | None = None
+        self.dirty = False
+        self.change_count = 0
+        self._committed = False
+
+    def __enter__(self) -> "WorkspaceTransaction":
+        STAGING_ROOT.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid4().hex[:12]
+        self.staging_dir = (STAGING_ROOT / f"{self.session_id}_{token}").resolve()
+
+        with self._lock:
+            if self.live_dir.is_dir():
+                shutil.copytree(
+                    self.live_dir,
+                    self.staging_dir,
+                    symlinks=False,
+                    ignore_dangling_symlinks=True,
+                )
+            else:
+                self.staging_dir.mkdir(parents=True, exist_ok=True)
+
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        if not self._committed:
+            self.rollback()
+
+    def execute_tool(self, fn_name: str, fn_args: dict) -> tuple[str, bool]:
+        """Run a tool strictly inside the staging directory.
+
+        Returns (result_message, did_mutate_successfully).
+        """
+        if self.staging_dir is None:
+            return "Error: Transaction is not active.", False
+
+        try:
+            if fn_name == "create_directory":
+                result = _create_directory_in(self.staging_dir, **fn_args)
+                mutated = result.startswith("Directory created:")
+            elif fn_name == "write_file":
+                result = _write_file_in(self.staging_dir, **fn_args)
+                mutated = result.startswith("File written successfully:")
+            elif fn_name == "list_files":
+                result = _list_files_in(self.staging_dir, **fn_args)
+                mutated = False
+            elif fn_name == "read_file":
+                result = _read_file_in(self.staging_dir, **fn_args)
+                mutated = False
+            else:
+                return f"Unknown tool: {fn_name}", False
+        except TypeError as exc:
+            return f"Invalid arguments for {fn_name}: {exc}", False
+
+        if mutated:
+            self.dirty = True
+            self.change_count += 1
+        return result, mutated
+
+    def commit(self) -> bool:
+        """Atomically swap the staged workspace into workspace/<session_id>/.
+
+        Uses same-filesystem os.replace() with backup rollback if the second
+        rename fails. Returns True if changes were committed.
+        """
+        if self._committed or self.staging_dir is None:
+            return False
+        if not self.dirty:
+            self.rollback()
+            self._committed = True
+            return False
+
+        backup_dir = (STAGING_ROOT / f"{self.session_id}_backup_{uuid.uuid4().hex[:8]}").resolve()
+
+        with self._lock:
+            had_live = self.live_dir.exists()
+            try:
+                if had_live:
+                    os.replace(self.live_dir, backup_dir)
+                os.replace(self.staging_dir, self.live_dir)
+            except OSError:
+                # Restore previous live workspace if swap failed partway through
+                if had_live and backup_dir.exists() and not self.live_dir.exists():
+                    try:
+                        os.replace(backup_dir, self.live_dir)
+                    except OSError:
+                        pass
+                raise
+            else:
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                try:
+                    os.utime(self.live_dir, None)
+                except OSError:
+                    pass
+                self._committed = True
+                return True
+
+    def rollback(self) -> None:
+        """Discard the staging directory, leaving the live workspace untouched."""
+        if self.staging_dir is not None and self.staging_dir.exists():
+            shutil.rmtree(self.staging_dir, ignore_errors=True)
 
 
 TOOL_SCHEMAS = [

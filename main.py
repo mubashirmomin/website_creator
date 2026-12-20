@@ -21,8 +21,8 @@ from tools import (
     MAX_WORKSPACE_BYTES,
     WORKSPACE_DIR,
     _get_existing_session_dir,
-    _get_session_dir,
     _safe_existing_path,
+    _validate_session_id,
     cleanup_inactive_workspaces,
     count_active_workspaces,
     touch_session,
@@ -320,7 +320,7 @@ def chat(
     sanitized_messages = validate_messages(req.messages)
 
     try:
-        _get_session_dir(req.session_id)
+        _validate_session_id(req.session_id)
         touch_session(req.session_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid session ID.")
