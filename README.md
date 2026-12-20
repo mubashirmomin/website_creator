@@ -2,6 +2,8 @@
 
 A full-stack web application that lets users build, edit, preview, inspect, and download multi-file websites through a natural-language AI chat interface. Powered by FastAPI and Google's Gemini API (via OpenAI-compatible tool calling), the app streams live responses and tool executions while isolating every user's generated files in a sandboxed workspace.
 
+Live Demo - https://ai-website-builder-sdpa.onrender.com/
+
 ## Features
 
 - **Modern Dark Glassmorphic UI:** Features a Welcome Dashboard with starter prompt cards, collapsible sidebar with searchable multi-session chat history, and a smooth Split-Screen Studio (with desktop/mobile preview toggles).
